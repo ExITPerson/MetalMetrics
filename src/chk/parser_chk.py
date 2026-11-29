@@ -5,7 +5,7 @@ import logging
 import asyncio
 from json import JSONDecodeError
 
-from playwright.async_api import async_playwright, BrowserContext
+from playwright.async_api import async_playwright, BrowserContext, Error
 
 from config.logging_config import setup_logging
 from config.settings import CHK_PROXIES_RAW, CHK_SEARCH_URL, CHK_COMPANY_URL
@@ -17,7 +17,6 @@ logger = setup_logging('parser_chk.log')
 
 
 class SearchCHK:
-    """ Поиск ссылки на компанию """
 
     def __init__(self):
         self._proxies = CHK_PROXIES_RAW
@@ -25,9 +24,9 @@ class SearchCHK:
         self._playwright = None
         self._browser = None
         self._retried = 0
+        self._browser_lock = asyncio.Lock()
 
     async def __aenter__(self):
-        """ Запуск Playwright и браузера """
         self._playwright = await async_playwright().start()
         self._browser = await self._playwright.chromium.launch(
             headless=True,
@@ -43,13 +42,11 @@ class SearchCHK:
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """ Закрытие контекстов, браузера и остановка Playwright """
         if self._browser:
             try:
                 for ctx in self._browser.contexts:
                     try:
                         await ctx.close()
-                        await asyncio.sleep(3)
                     except Exception:
                         pass
             except Exception:
@@ -57,20 +54,44 @@ class SearchCHK:
 
             try:
                 await self._browser.close()
-                await asyncio.sleep(3)
             except Exception:
                 pass
 
         if self._playwright:
             try:
                 await self._playwright.stop()
-                await asyncio.sleep(3)
             except Exception:
                 pass
 
+    async def _ensure_browser(self):
+        if self._browser is None or not self._browser.is_connected():
+            logger.error("Браузер мёртв — пересоздаю")
+            try:
+                if self._browser:
+                    await self._browser.close()
+            except Exception:
+                pass
+            self._browser = await self._playwright.chromium.launch(
+                headless=True,
+                args=[
+                    '--disable-blink-features=AutomationControlled',
+                    '--no-sandbox',
+                    '--disable-dev-shm-usage',
+                    '--disable-gpu',
+                ],
+            )
+
+    def _is_target_closed_error(self, e: Exception) -> bool:
+        msg = str(e).lower()
+        return "target page, context or browser has been closed" in msg \
+            or "has been closed" in msg \
+            or "browser has been closed" in msg
+
     @log_calls(logger=logger, level=logging.DEBUG, log_args=False, log_result=False)
     async def _create_context(self, proxy: str) -> BrowserContext:
-        """ Создание контекста с прокси и маскировкой автоматизации """
+        async with self._browser_lock:
+            await self._ensure_browser()
+
         context = await self._browser.new_context(
             proxy=parse_proxy(proxy),
             viewport={'width': 1920, 'height': 1080},
@@ -96,16 +117,17 @@ class SearchCHK:
 
     @log_calls(logger=logger, level=logging.DEBUG, log_args=False, log_result=False)
     async def _context_close(self, context: BrowserContext) -> None:
-        """ Безопасное закрытие контекста """
         try:
             await context.close()
-            await asyncio.sleep(3)
         except Exception:
             pass
 
     @log_calls(logger=logger, level=logging.INFO)
     async def search_chk(self, query: str, retry_count: int = 0) -> dict | None:
-        """ Поиск ссылки на компанию по запросу `query` """
+        if not query or not query.strip():
+            logger.warning("search_chk: пустой запрос")
+            return None
+
         proxy = await self._proxy_rotator.get_next_proxy()
         if not proxy:
             return None
@@ -121,7 +143,6 @@ class SearchCHK:
                 await self._proxy_rotator.report_fails(
                     proxy, is_blok_ip=(response.status == 429 if response else False)
                 )
-                await self._context_close(context)
                 return None
 
             await asyncio.sleep(random.uniform(4, 7))
@@ -138,6 +159,7 @@ class SearchCHK:
                 if await page.query_selector(sel):
                     await self._proxy_rotator.report_fails(proxy, is_blok_ip=True)
                     await self._context_close(context)
+                    context = None
                     if retry_count < 2:
                         self._retried += 1
                         await asyncio.sleep(120)
@@ -179,17 +201,22 @@ class SearchCHK:
 
             if link and (link.startswith('/company/') or link.startswith('/ip/')):
                 await self._proxy_rotator.report_success(proxy)
-                await self._context_close(context)
-                return {'link':link, 'inn': query}
+                return {'link': link, 'inn': query}
 
             if await page.query_selector('text=/не найден|ничего не|no results/i'):
-                await self._context_close(context)
                 return None
 
-            await self._context_close(context)
             return None
 
         except Exception as e:
+            if self._is_target_closed_error(e):
+                logger.error(f"Браузер/контекст закрыт: {e}. Пересоздаём браузер, прокси не баним.")
+                async with self._browser_lock:
+                    await self._ensure_browser()
+                if retry_count < 2:
+                    return await self.search_chk(query, retry_count + 1)
+                return None
+
             err_str = str(e)
             is_429 = '429' in err_str or 'Too Many Requests' in err_str
             await self._proxy_rotator.report_fails(proxy, is_blok_ip=is_429)
@@ -197,15 +224,16 @@ class SearchCHK:
             if is_429 and retry_count < 2:
                 self._retried += 1
                 await asyncio.sleep(60)
-                await self._context_close(context)
                 return await self.search_chk(query, retry_count + 1)
 
-            await self._context_close(context)
             return None
+
+        finally:
+            if context:
+                await self._context_close(context)
 
 
 class FinancesParserCHK:
-    """ Парсинг финансовой отчётности компании """
 
     def __init__(self):
         self._proxies = CHK_PROXIES_RAW
@@ -213,9 +241,9 @@ class FinancesParserCHK:
         self._playwright = None
         self._browser = None
         self._retried = 0
+        self._browser_lock = asyncio.Lock()
 
     async def __aenter__(self):
-        """ Запуск Playwright и браузера """
         self._playwright = await async_playwright().start()
         self._browser = await self._playwright.chromium.launch(
             headless=True,
@@ -231,13 +259,11 @@ class FinancesParserCHK:
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """ Закрытие контекстов, браузера и остановка Playwright """
         if self._browser:
             try:
                 for ctx in self._browser.contexts:
                     try:
                         await ctx.close()
-                        await asyncio.sleep(3)
                     except Exception:
                         pass
             except Exception:
@@ -245,20 +271,44 @@ class FinancesParserCHK:
 
             try:
                 await self._browser.close()
-                await asyncio.sleep(3)
             except Exception:
                 pass
 
         if self._playwright:
             try:
                 await self._playwright.stop()
-                await asyncio.sleep(3)
             except Exception:
                 pass
 
+    async def _ensure_browser(self):
+        if self._browser is None or not self._browser.is_connected():
+            logger.error("Браузер мёртв — пересоздаю")
+            try:
+                if self._browser:
+                    await self._browser.close()
+            except Exception:
+                pass
+            self._browser = await self._playwright.chromium.launch(
+                headless=True,
+                args=[
+                    '--disable-blink-features=AutomationControlled',
+                    '--no-sandbox',
+                    '--disable-dev-shm-usage',
+                    '--disable-gpu',
+                ],
+            )
+
+    def _is_target_closed_error(self, e: Exception) -> bool:
+        msg = str(e).lower()
+        return "target page, context or browser has been closed" in msg \
+            or "has been closed" in msg \
+            or "browser has been closed" in msg
+
     @log_calls(logger=logger, level=logging.DEBUG, log_args=False, log_result=False)
     async def _create_context(self, proxy: str) -> BrowserContext:
-        """ Создание контекста с прокси и маскировкой автоматизации """
+        async with self._browser_lock:
+            await self._ensure_browser()
+
         context = await self._browser.new_context(
             proxy=parse_proxy(proxy),
             viewport={'width': 1920, 'height': 1080},
@@ -284,16 +334,13 @@ class FinancesParserCHK:
 
     @log_calls(logger=logger, level=logging.DEBUG, log_args=False, log_result=False)
     async def _context_close(self, context: BrowserContext) -> None:
-        """ Безопасное закрытие контекста """
         try:
             await context.close()
-            await asyncio.sleep(3)
         except Exception:
             pass
 
     @log_calls(logger=logger, level=logging.DEBUG, log_result=False)
     async def _fetch_page(self, url: str, retries: int = 3) -> str | None:
-        """ Загрузка HTML страницы с ротацией прокси и обработкой 429/капчи """
         for r in range(retries):
             proxy = await self._proxy_rotator.get_next_proxy()
             if not proxy:
@@ -332,6 +379,7 @@ class FinancesParserCHK:
                     if await page.query_selector(sel):
                         await self._proxy_rotator.report_fails(proxy, is_blok_ip=True)
                         await self._context_close(context)
+                        context = None
                         if r < 2:
                             self._retried += 1
                             await asyncio.sleep(120)
@@ -345,21 +393,23 @@ class FinancesParserCHK:
                 await self._proxy_rotator.report_success(proxy)
                 return html
 
-            except Exception:
+            except Exception as e:
+                if self._is_target_closed_error(e):
+                    logger.error(f"Браузер/контекст закрыт: {e}. Пересоздаём браузер, прокси не баним.")
+                    async with self._browser_lock:
+                        await self._ensure_browser()
+                    continue
+
                 await self._proxy_rotator.report_fails(proxy, is_blok_ip=False)
 
             finally:
                 if context:
-                    try:
-                        await context.close()
-                    except Exception:
-                        pass
+                    await self._context_close(context)
 
         return None
 
     @staticmethod
     def _extract_series(html: str, code: str) -> list[dict]:
-        """Извлекает данные для нахождения инфо. для выручки и чистого долга"""
         pattern = rf'if\s*\(\s*code\s*==\s*["\']{code}["\']\s*\)\s*{{?\s*var\s+series\s*=\s*\[\[(.*?)\]\]'
         match = re.search(pattern, html, re.DOTALL)
         if not match:
@@ -373,7 +423,6 @@ class FinancesParserCHK:
 
     @staticmethod
     def _find_object_end(html: str, start_idx: int) -> int:
-        """ Находит индекс """
         depth = 0
         in_string = False
         escape = False
@@ -401,7 +450,6 @@ class FinancesParserCHK:
 
     @log_calls(logger=logger, level=logging.DEBUG, log_result=False)
     def extract_financial(self, html: str) -> list[dict]:
-        """ Извлекает выручку и чистую прибыль по годам """
         labels_match = re.search(r'(?:var|const)\s+labels\s*=\s*\[(.*?)\];', html)
         if not labels_match:
             return []
@@ -428,7 +476,6 @@ class FinancesParserCHK:
 
     @log_calls(logger=logger, level=logging.DEBUG, log_result=False)
     def extract_extended_statement_data(self, html_content: str) -> dict:
-        """ Детализированные данные по годам """
         marker = "extendedStatementData:"
         start_idx = html_content.find(marker)
         if start_idx == -1:
@@ -453,7 +500,6 @@ class FinancesParserCHK:
 
     @staticmethod
     def _extract_company_id(company_url: str) -> str:
-        """ Извлекает ID компании"""
         company_url = re.sub(r'/finances.*$', '', company_url.rstrip("/"))
         match = re.search(r'/company/[^/]*?-(\d+)$', company_url)
         if not match:
@@ -464,7 +510,6 @@ class FinancesParserCHK:
 
     @log_calls(logger=logger, level=logging.DEBUG, log_result=False)
     def extract_statement_data(self, html_content: str) -> dict:
-        """ Плоские данные по годам """
         marker = "statementData:"
         start_idx = html_content.find(marker)
         if start_idx == -1:
@@ -489,7 +534,6 @@ class FinancesParserCHK:
 
     @log_calls(logger=logger, level=logging.DEBUG, log_result=False)
     def extract_and_calculate_net_debt(self, html_content: str) -> list[dict]:
-        """ Считает чистый долг по годам """
         extended = self.extract_extended_statement_data(html_content)
         flat = self.extract_statement_data(html_content)
 
@@ -553,7 +597,6 @@ class FinancesParserCHK:
 
     @log_calls(logger=logger, level=logging.INFO, log_result=False)
     async def parse_company(self, company_url: str, inn: str) -> dict:
-        """ Главная функция """
         company_id = self._extract_company_id(company_url)
 
         finance_url = f'{CHK_COMPANY_URL}/company/{company_id}/finances'
