@@ -1,5 +1,4 @@
 import logging
-import threading
 import time
 import asyncio
 from urllib.parse import urlparse
@@ -12,19 +11,10 @@ logger = setup_logging('proxy.log')
 
 @log_calls(logger=logger, level=logging.DEBUG)
 def parse_proxy(proxy: str) -> dict:
-    """ Преобразует строку прокси в dict для Playwright.
-
-    Поддерживаемые форматы:
-      - host:port:user:pass                 (plain)
-      - host:port                           (plain без авторизации)
-      - http://USER:PASS@HOST:PORT          (стандартный URI)
-      - http://HOST:PORT@USER:PASS          (gate-формат из CHK_PROXIES)
-    """
-    # 1. Строки со схемой — пробуем разобрать как URI
+    """ Преобразует строку прокси в dict для Playwright """
     if '://' in proxy:
         return _parse_scheme_proxy(proxy)
 
-    # 2. Plain-формат host:port:user:pass или host:port
     parts = proxy.split(':', 3)
     if len(parts) == 4:
         host, port, user, password = parts
@@ -42,32 +32,24 @@ def parse_proxy(proxy: str) -> dict:
 
 
 def _parse_scheme_proxy(proxy: str) -> dict:
-    """ Разбирает прокси формата scheme://... — поддерживает оба порядка
-    host/creds (стандартный URI и gate-формат).
-    """
+    """ Разбивка прокси """
     u = urlparse(proxy)
 
-    # Стандартный URI: hostname — реальный хост, port — int,
-    # username/password — креды. urlparse не падает.
     try:
         std_host = u.hostname
-        std_port = u.port          # ValueError, если порт не число
+        std_port = u.port
     except ValueError:
         std_host, std_port = None, None
 
     if std_host and std_port and u.username and u.password:
-        # http://USER:PASS@HOST:PORT
         return {
             'server': f'{u.scheme}://{std_host}:{std_port}',
             'username': u.username,
             'password': u.password,
         }
 
-    # Иначе — gate-формат: http://HOST:PORT@USER:PASS
-    # urlparse читает его наоборот (username=HOST, password=PORT,
-    # hostname=USER, port=PASS→ValueError), поэтому разбираем вручную.
     scheme, rest = proxy.split('://', 1)
-    left, right = rest.rsplit('@', 1)          # left='HOST:PORT', right='USER:PASS'
+    left, right = rest.rsplit('@', 1)
     host, port_s = left.rsplit(':', 1)
     user, pw = right.rsplit(':', 1)
 

@@ -12,20 +12,15 @@ def log_calls(
     log_time: bool = True,
     max_repr_len: int = 200,
 ):
-    """
-    Декоратор для логирования вызовов функций.
-    Поддерживает и sync, и async функции.
-    """
+    """ Декоратор для логирования вызовов функций. """
     def decorator(func):
         func_name = func.__qualname__
 
-        # Если функция async — используем async wrapper
         if inspect.iscoroutinefunction(func):
             @functools.wraps(func)
             async def async_wrapper(*args, **kwargs):
                 _logger = logger or logging.getLogger()
 
-                # --- Лог аргументов ---
                 if log_args:
                     args_for_log = args[1:] if args and hasattr(args[0], func.__name__) else args
                     args_str = _short_repr(args_for_log, max_repr_len)
@@ -60,7 +55,6 @@ def log_calls(
 
             return async_wrapper
 
-        # Синхронная функция — старый wrapper
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             _logger = logger or logging.getLogger()

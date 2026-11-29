@@ -7,7 +7,7 @@ PROXY_FILE = PROJECT_ROOT / "data" / "proxy.json"
 
 
 def load_proxies_from_json(path: Path = PROXY_FILE) -> list[str]:
-    """Читает data/proxy.json и возвращает список строк http://USER:PASS@HOST:PORT."""
+    """ Читает data/proxy.json и возвращает список строк http://USER:PASS@HOST:PORT."""
     if not path.exists():
         raise FileNotFoundError(f"Файл прокси не найден: {path}")
 
@@ -15,7 +15,7 @@ def load_proxies_from_json(path: Path = PROXY_FILE) -> list[str]:
         raw = json.load(f)
 
     if not isinstance(raw, list):
-        raise ValueError(f"Ожидался список, получено: {type(raw)}")
+        raise ValueError(f"Неверный формат: {type(raw)}")
 
     proxies: list[str] = []
     for item in raw:
