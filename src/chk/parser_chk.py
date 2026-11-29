@@ -3,9 +3,10 @@ import json
 import time
 import random
 import logging
+import asyncio
 from json import JSONDecodeError
 
-from playwright.sync_api import sync_playwright, BrowserContext
+from playwright.async_api import async_playwright, BrowserContext
 
 from config.logging_config import setup_logging
 from config.settings import CHK_PROXIES_RAW, CHK_SEARCH_URL, CHK_COMPANY_URL
@@ -26,10 +27,10 @@ class SearchCHK:
         self._browser = None
         self._retried = 0
 
-    def __enter__(self):
+    async def __aenter__(self):
         """ Запуск Playwright и браузера """
-        self._playwright = sync_playwright().start()
-        self._browser = self._playwright.chromium.launch(
+        self._playwright = await async_playwright().start()
+        self._browser = await self._playwright.chromium.launch(
             headless=True,
             args=[
                 '--disable-blink-features=AutomationControlled',
@@ -42,36 +43,36 @@ class SearchCHK:
         )
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
         """ Закрытие контекстов, браузера и остановка Playwright """
         if self._browser:
             try:
                 for ctx in self._browser.contexts:
                     try:
-                        ctx.close()
-                        time.sleep(3)
+                        await ctx.close()
+                        await asyncio.sleep(3)
                     except Exception:
                         pass
             except Exception:
                 pass
 
             try:
-                self._browser.close()
-                time.sleep(3)
+                await self._browser.close()
+                await asyncio.sleep(3)
             except Exception:
                 pass
 
         if self._playwright:
             try:
-                self._playwright.stop()
-                time.sleep(3)
+                await self._playwright.stop()
+                await asyncio.sleep(3)
             except Exception:
                 pass
 
     @log_calls(logger=logger, level=logging.DEBUG, log_args=False, log_result=False)
-    def _create_context(self, proxy: str) -> BrowserContext:
+    async def _create_context(self, proxy: str) -> BrowserContext:
         """ Создание контекста с прокси и маскировкой автоматизации """
-        context = self._browser.new_context(
+        context = await self._browser.new_context(
             proxy=parse_proxy(proxy),
             viewport={'width': 1920, 'height': 1080},
             user_agent=(
@@ -86,7 +87,7 @@ class SearchCHK:
             color_scheme='light',
         )
 
-        context.add_init_script("""
+        await context.add_init_script("""
             Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
             Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
             window.chrome = { runtime: {} };
@@ -95,36 +96,36 @@ class SearchCHK:
         return context
 
     @log_calls(logger=logger, level=logging.DEBUG, log_args=False, log_result=False)
-    def _context_close(self, context: BrowserContext) -> None:
+    async def _context_close(self, context: BrowserContext) -> None:
         """ Безопасное закрытие контекста """
         try:
-            context.close()
-            time.sleep(3)
+            await context.close()
+            await asyncio.sleep(3)
         except Exception:
             pass
 
     @log_calls(logger=logger, level=logging.INFO)
-    def search_chk(self, query: str, retry_count: int = 0) -> dict | None:
+    async def search_chk(self, query: str, retry_count: int = 0) -> dict | None:
         """ Поиск ссылки на компанию по запросу `query` """
-        proxy = self._proxy_rotator.get_next_proxy()
+        proxy = await self._proxy_rotator.get_next_proxy()
         if not proxy:
             return None
 
         context = None
         try:
-            context = self._create_context(proxy)
-            page = context.new_page()
+            context = await self._create_context(proxy)
+            page = await context.new_page()
 
             search_url = f'{CHK_SEARCH_URL}{query}'
-            response = page.goto(search_url, wait_until='domcontentloaded', timeout=30000)
+            response = await page.goto(search_url, wait_until='domcontentloaded', timeout=30000)
             if not response or response.status >= 400:
-                self._proxy_rotator.report_fails(
+                await self._proxy_rotator.report_fails(
                     proxy, is_blok_ip=(response.status == 429 if response else False)
                 )
-                self._context_close(context)
+                await self._context_close(context)
                 return None
 
-            time.sleep(random.uniform(4, 7))
+            await asyncio.sleep(random.uniform(4, 7))
 
             captcha_selectors = [
                 'iframe[src*="captcha"]',
@@ -135,16 +136,16 @@ class SearchCHK:
             ]
 
             for sel in captcha_selectors:
-                if page.query_selector(sel):
-                    self._proxy_rotator.report_fails(proxy, is_blok_ip=True)
-                    self._context_close(context)
+                if await page.query_selector(sel):
+                    await self._proxy_rotator.report_fails(proxy, is_blok_ip=True)
+                    await self._context_close(context)
                     if retry_count < 2:
                         self._retried += 1
-                        time.sleep(120)
-                        return self.search_chk(query, retry_count + 1)
+                        await asyncio.sleep(120)
+                        return await self.search_chk(query, retry_count + 1)
                     return None
 
-            content = page.content()
+            content = await page.content()
 
             data = None
             link = None
@@ -171,36 +172,36 @@ class SearchCHK:
                         link = match.group(1)
 
             if not link:
-                links = page.query_selector_all('a[href^="/company/"], a[href^="/ip/"]')
+                links = await page.query_selector_all('a[href^="/company/"], a[href^="/ip/"]')
                 if links:
-                    href = links[0].get_attribute('href')
+                    href = await links[0].get_attribute('href')
                     if href:
                         link = href
 
             if link and (link.startswith('/company/') or link.startswith('/ip/')):
-                self._proxy_rotator.report_success(proxy)
-                self._context_close(context)
+                await self._proxy_rotator.report_success(proxy)
+                await self._context_close(context)
                 return {'link':link, 'inn': query}
 
-            if page.query_selector('text=/не найден|ничего не|no results/i'):
-                self._context_close(context)
+            if await page.query_selector('text=/не найден|ничего не|no results/i'):
+                await self._context_close(context)
                 return None
 
-            self._context_close(context)
+            await self._context_close(context)
             return None
 
         except Exception as e:
             err_str = str(e)
             is_429 = '429' in err_str or 'Too Many Requests' in err_str
-            self._proxy_rotator.report_fails(proxy, is_blok_ip=is_429)
+            await self._proxy_rotator.report_fails(proxy, is_blok_ip=is_429)
 
             if is_429 and retry_count < 2:
                 self._retried += 1
-                time.sleep(60)
-                self._context_close(context)
-                return self.search_chk(query, retry_count + 1)
+                await asyncio.sleep(60)
+                await self._context_close(context)
+                return await self.search_chk(query, retry_count + 1)
 
-            self._context_close(context)
+            await self._context_close(context)
             return None
 
 
@@ -214,10 +215,10 @@ class FinancesParserCHK:
         self._browser = None
         self._retried = 0
 
-    def __enter__(self):
+    async def __aenter__(self):
         """ Запуск Playwright и браузера """
-        self._playwright = sync_playwright().start()
-        self._browser = self._playwright.chromium.launch(
+        self._playwright = await async_playwright().start()
+        self._browser = await self._playwright.chromium.launch(
             headless=True,
             args=[
                 '--disable-blink-features=AutomationControlled',
@@ -230,36 +231,36 @@ class FinancesParserCHK:
         )
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
         """ Закрытие контекстов, браузера и остановка Playwright """
         if self._browser:
             try:
                 for ctx in self._browser.contexts:
                     try:
-                        ctx.close()
-                        time.sleep(3)
+                        await ctx.close()
+                        await asyncio.sleep(3)
                     except Exception:
                         pass
             except Exception:
                 pass
 
             try:
-                self._browser.close()
-                time.sleep(3)
+                await self._browser.close()
+                await asyncio.sleep(3)
             except Exception:
                 pass
 
         if self._playwright:
             try:
-                self._playwright.stop()
-                time.sleep(3)
+                await self._playwright.stop()
+                await asyncio.sleep(3)
             except Exception:
                 pass
 
     @log_calls(logger=logger, level=logging.DEBUG, log_args=False, log_result=False)
-    def _create_context(self, proxy: str) -> BrowserContext:
+    async def _create_context(self, proxy: str) -> BrowserContext:
         """ Создание контекста с прокси и маскировкой автоматизации """
-        context = self._browser.new_context(
+        context = await self._browser.new_context(
             proxy=parse_proxy(proxy),
             viewport={'width': 1920, 'height': 1080},
             user_agent=(
@@ -274,7 +275,7 @@ class FinancesParserCHK:
             color_scheme='light',
         )
 
-        context.add_init_script("""
+        await context.add_init_script("""
             Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
             Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
             window.chrome = { runtime: {} };
@@ -283,41 +284,41 @@ class FinancesParserCHK:
         return context
 
     @log_calls(logger=logger, level=logging.DEBUG, log_args=False, log_result=False)
-    def _context_close(self, context: BrowserContext) -> None:
+    async def _context_close(self, context: BrowserContext) -> None:
         """ Безопасное закрытие контекста """
         try:
-            context.close()
-            time.sleep(3)
+            await context.close()
+            await asyncio.sleep(3)
         except Exception:
             pass
 
     @log_calls(logger=logger, level=logging.DEBUG, log_result=False)
-    def _fetch_page(self, url: str, retries: int = 3) -> str | None:
+    async def _fetch_page(self, url: str, retries: int = 3) -> str | None:
         """ Загрузка HTML страницы с ротацией прокси и обработкой 429/капчи """
         for r in range(retries):
-            proxy = self._proxy_rotator.get_next_proxy()
+            proxy = await self._proxy_rotator.get_next_proxy()
             if not proxy:
                 return None
 
             context = None
             try:
-                context = self._create_context(proxy)
-                page = context.new_page()
+                context = await self._create_context(proxy)
+                page = await context.new_page()
 
-                time.sleep(3)
+                await asyncio.sleep(3)
 
-                response = page.goto(url, wait_until='domcontentloaded', timeout=30000)
+                response = await page.goto(url, wait_until='domcontentloaded', timeout=30000)
 
                 if not response:
-                    self._proxy_rotator.report_fails(proxy, is_blok_ip=False)
+                    await self._proxy_rotator.report_fails(proxy, is_blok_ip=False)
                     continue
 
                 if response.status == 429:
-                    self._proxy_rotator.report_fails(proxy, is_blok_ip=True)
+                    await self._proxy_rotator.report_fails(proxy, is_blok_ip=True)
                     continue
 
                 if response.status >= 400:
-                    self._proxy_rotator.report_fails(proxy, is_blok_ip=False)
+                    await self._proxy_rotator.report_fails(proxy, is_blok_ip=False)
                     continue
 
                 captcha = [
@@ -329,29 +330,29 @@ class FinancesParserCHK:
                 ]
 
                 for sel in captcha:
-                    if page.query_selector(sel):
-                        self._proxy_rotator.report_fails(proxy, is_blok_ip=True)
-                        self._context_close(context)
+                    if await page.query_selector(sel):
+                        await self._proxy_rotator.report_fails(proxy, is_blok_ip=True)
+                        await self._context_close(context)
                         if r < 2:
                             self._retried += 1
-                            time.sleep(120)
-                            return self._fetch_page(url, retries)
+                            await asyncio.sleep(120)
+                            return await self._fetch_page(url, retries)
                         return None
 
-                time.sleep(random.uniform(1, 3))
+                await asyncio.sleep(random.uniform(1, 3))
 
-                html = page.content()
+                html = await page.content()
 
-                self._proxy_rotator.report_success(proxy)
+                await self._proxy_rotator.report_success(proxy)
                 return html
 
             except Exception:
-                self._proxy_rotator.report_fails(proxy, is_blok_ip=False)
+                await self._proxy_rotator.report_fails(proxy, is_blok_ip=False)
 
             finally:
                 if context:
                     try:
-                        context.close()
+                        await context.close()
                     except Exception:
                         pass
 
@@ -552,15 +553,15 @@ class FinancesParserCHK:
         return sorted(result_by_year.values(), key=lambda x: x['year'])
 
     @log_calls(logger=logger, level=logging.INFO, log_result=False)
-    def parse_company(self, company_url: str, inn: str) -> dict:
+    async def parse_company(self, company_url: str, inn: str) -> dict:
         """ Главная функция """
         company_id = self._extract_company_id(company_url)
 
         finance_url = f'{CHK_COMPANY_URL}/company/{company_id}/finances'
         accounting_url = f'{CHK_COMPANY_URL}/company/{company_id}/finances/accounting'
 
-        finance_html = self._fetch_page(finance_url)
-        accounting_html = self._fetch_page(accounting_url)
+        finance_html = await self._fetch_page(finance_url)
+        accounting_html = await self._fetch_page(accounting_url)
 
         financials = self.extract_financial(finance_html) if finance_html else []
         net_debt = self.extract_and_calculate_net_debt(accounting_html) if accounting_html else []

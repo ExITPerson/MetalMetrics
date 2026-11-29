@@ -46,7 +46,6 @@ class ClientCHK:
             'by': 'okved',
             'obj': 'org',
             'query': okved,
-            # 'active': 'True',
             'page': page,
         }
 
@@ -96,20 +95,19 @@ class ClientCHK:
                     break
 
                 for company in companies:
-                    if company.get('Статус') != 'Не действует':
-                        data.append({
-                            'priority': OKVED_PRIORITY_MAP.get(okved),
-                            'name': company.get('НаимСокр'),
-                            'inn': company.get('ИНН'),
-                            'status': company.get('Статус'),
-                            'date_registration': company.get('ДатаРег'),
-                            'date_liquidation': company.get('ДатаЛикв', None),
-                            'okved_id': okved,
-                            'okved_name': company.get('ОКВЭД'),
-                            'region_id': company.get('РегионКод'),
-                            'region_name': REGIONS_DICT.get(company.get('РегионКод')),
-                        })
-                        okved_count += 1
+                    data.append({
+                        'priority': OKVED_PRIORITY_MAP.get(okved),
+                        'name': company.get('НаимСокр'),
+                        'inn': company.get('ИНН'),
+                        'status': company.get('Статус'),
+                        'date_registration': company.get('ДатаРег'),
+                        'date_liquidation': company.get('ДатаЛикв', None),
+                        'okved_id': okved,
+                        'okved_name': company.get('ОКВЭД'),
+                        'region_id': company.get('РегионКод'),
+                        'region_name': REGIONS_DICT.get(company.get('РегионКод')),
+                    })
+                    okved_count += 1
 
                 current_page = result.get('СтрТекущ', 1)
                 total_pages = result.get('СтрВсего', 1)

@@ -7,8 +7,11 @@ services:
     environment:
       CLICKHOUSE_USER: default
       CLICKHOUSE_PASSWORD_FILE: /run/secrets/clickhouse_password
+      CLICKHOUSE_LISTEN_HOST: 0.0.0.0
     volumes:
       - ch_data:/var/lib/clickhouse
+      - ./config/listen.xml:/etc/clickhouse-server/config.d/listen.xml
+      - ./config/users.xml:/etc/clickhouse-server/users.d/users.xml
     secrets:
       - clickhouse_password
 volumes:

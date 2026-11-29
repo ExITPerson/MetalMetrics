@@ -15,7 +15,7 @@ def add_entries(db_name: str, table_name: str, columns: list[str], rows: list[tu
     query = f'INSERT INTO {db_name}.{table_name} ({cols_sql}) VALUES'
 
     client.execute(query, rows)
-    logger.info(
+    logger.debug(
         "add_entries: вставлено %d строк в %s.%s (колонок: %d)",
         len(rows), db_name, table_name, len(columns),
     )
@@ -23,7 +23,7 @@ def add_entries(db_name: str, table_name: str, columns: list[str], rows: list[tu
 
 def show_table(db_name: str, table_name: str, limit: int = 10) -> list[dict]:
     """ Показывает первые несколько строк таблицы """
-    query = f'SELECT * FROM {db_name}.{table_name} LIMIT {limit}'
+    query = f'SELECT * FROM {db_name}.{table_name} FINAL LIMIT {limit}'
     result = client.execute(query, with_column_types=True)
 
     rows, columns = result
@@ -32,3 +32,4 @@ def show_table(db_name: str, table_name: str, limit: int = 10) -> list[dict]:
     data = [dict(zip(col_names, row)) for row in rows]
     logger.info("show_table: %s.%s — %d строк", db_name, table_name, len(data))
     return data
+

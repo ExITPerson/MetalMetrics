@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<clickhouse>
+    <users>
+        <default>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <readonly>2</readonly>
+        </default>
+    </users>
+</clickhouse>

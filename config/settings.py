@@ -1,25 +1,35 @@
 import json
 import os
+from pathlib import Path
+
 from dotenv import load_dotenv
 from pydantic import Field
 
+from src.chk.proxy_loader import load_proxies_from_json
+
 load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+PROXY_FILE = BASE_DIR / "data" / "proxy.json"
 
 # --- БД ---
 HOST_DB = os.getenv('HOST_DB')
 PORT_DB = os.getenv('PORT_DB')
 USER_DB = os.getenv('USER_DB')
 PASSWORD_DB = os.getenv('PASSWORD_DB')
+DB_NAME = os.getenv('DB_NAME')
 
 # --- Создание таблиц ---
 COMPANY_TABLE_NAME = os.getenv('COMPANY_TABLE_NAME')
 COMPANY_TABLE_COLUMNS = {}
+FINANCIALS_TABLE_NAME = os.getenv('FINANCIALS_TABLE_NAME')
+LINK_TABLE_NAME = os.getenv('LINK_TABLE_NAME')
+NET_DEBT_TABLE_NAME = os.getenv('NET_DEBT_TABLE_NAME')
 
 # --- CHK ---
 API_URL = os.getenv('API_URL')
 TOKEN = os.getenv('TOKEN')
-CHK_PROXIES = os.getenv('CHK_PROXIES')
-CHK_PROXIES_RAW = json.loads(CHK_PROXIES)
+CHK_PROXIES_RAW = load_proxies_from_json(PROXY_FILE)
 CHK_SEARCH_URL=os.getenv('CHK_SEARCH_URL')
 CHK_COMPANY_URL=os.getenv('CHK_COMPANY_URL')
 
@@ -29,14 +39,13 @@ with open('data/region.json', 'r', encoding='utf-8') as f:
 
 
 """ Разделение ОКВЭДов по приоритетности """
-# --- Высокий приоритет ---
 OKVED_HOT_CLIENTS = [
     "25.62",        # Механическая обработка металла (резка, пробивка, гибка)
     "25.6",         # Родительский код (25.61 + 25.62)
     "25.61",        # Обработка металлов и нанесение покрытий
     "24.33",        # Холодная штамповка/гибка профилей
 ]
-# --- Средний приоритет ---
+
 OKVED_WARM_CLIENTS = [
     "25.50.1",      # Ковка, прессование, штамповка
     "25.50.2",      # Штамповка/профилирование листового металла
@@ -58,7 +67,6 @@ OKVED_WARM_CLIENTS = [
     "25.99.24",     # Прочие металлоизделия
     "25.99.29",     # Прочие металлоизделия
 ]
-# --- Низкий приоритет ---
 OKVED_COLD_CLIENTS = [
     "29.1",         # Машины и оборудование общего назначения
     "29.2",         # Прочие машины и оборудование
@@ -66,7 +74,6 @@ OKVED_COLD_CLIENTS = [
     "28.25.1",      # Холодильное оборудование
     "28.25.2",      # Вентиляционное оборудование
 ]
-# --- Под вопросом / конкуренты ---
 OKVED_NOT_CLIENTS = [
     # Производители станков (конкуренты)
     "28.41", "28.41.1", "28.41.2",
@@ -97,4 +104,31 @@ COMPANY_COLUMNS = {
     'region_id':         'LowCardinality(String)',
     'region_name':       'String',
     'parsed_at':         'DateTime DEFAULT now()',
+}
+
+LINK_COLUMNS = {
+    'inn': 'String',
+    'link': 'String',
+    'parsed_at': 'DateTime DEFAULT now()',
+}
+
+FINANCIALS_COLUMNS = {
+    'inn':           'String',
+    'year':          'UInt16',
+    'revenue_value': 'Float64',
+    'revenue_text':  'String',
+    'profit_value':  'Float64',
+    'profit_text':   'String',
+    'parsed_at':     'DateTime DEFAULT now()',
+}
+
+NET_DEBT_COLUMNS = {
+    'inn':              'String',
+    'year':             'UInt16',
+    'short_term_loans': 'Float64',
+    'long_term_loans':  'Float64',
+    'total_debt':       'Float64',
+    'cash':             'Float64',
+    'net_debt':         'Float64',
+    'parsed_at':        'DateTime DEFAULT now()',
 }

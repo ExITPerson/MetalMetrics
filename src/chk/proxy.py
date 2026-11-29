@@ -1,6 +1,8 @@
 import logging
 import threading
 import time
+import asyncio
+from urllib.parse import urlparse
 
 from config.logging_config import setup_logging
 from utils.logging_decorators import log_calls
@@ -10,7 +12,19 @@ logger = setup_logging('proxy.log')
 
 @log_calls(logger=logger, level=logging.DEBUG)
 def parse_proxy(proxy: str) -> dict:
-    """ Преобразует строку 'host:port:user:pass' в dict для Playwright """
+    """ Преобразует строку прокси в dict для Playwright.
+
+    Поддерживаемые форматы:
+      - host:port:user:pass                 (plain)
+      - host:port                           (plain без авторизации)
+      - http://USER:PASS@HOST:PORT          (стандартный URI)
+      - http://HOST:PORT@USER:PASS          (gate-формат из CHK_PROXIES)
+    """
+    # 1. Строки со схемой — пробуем разобрать как URI
+    if '://' in proxy:
+        return _parse_scheme_proxy(proxy)
+
+    # 2. Plain-формат host:port:user:pass или host:port
     parts = proxy.split(':', 3)
     if len(parts) == 4:
         host, port, user, password = parts
@@ -27,6 +41,48 @@ def parse_proxy(proxy: str) -> dict:
     raise ValueError(f'Неизвестный формат {proxy}')
 
 
+def _parse_scheme_proxy(proxy: str) -> dict:
+    """ Разбирает прокси формата scheme://... — поддерживает оба порядка
+    host/creds (стандартный URI и gate-формат).
+    """
+    u = urlparse(proxy)
+
+    # Стандартный URI: hostname — реальный хост, port — int,
+    # username/password — креды. urlparse не падает.
+    try:
+        std_host = u.hostname
+        std_port = u.port          # ValueError, если порт не число
+    except ValueError:
+        std_host, std_port = None, None
+
+    if std_host and std_port and u.username and u.password:
+        # http://USER:PASS@HOST:PORT
+        return {
+            'server': f'{u.scheme}://{std_host}:{std_port}',
+            'username': u.username,
+            'password': u.password,
+        }
+
+    # Иначе — gate-формат: http://HOST:PORT@USER:PASS
+    # urlparse читает его наоборот (username=HOST, password=PORT,
+    # hostname=USER, port=PASS→ValueError), поэтому разбираем вручную.
+    scheme, rest = proxy.split('://', 1)
+    left, right = rest.rsplit('@', 1)          # left='HOST:PORT', right='USER:PASS'
+    host, port_s = left.rsplit(':', 1)
+    user, pw = right.rsplit(':', 1)
+
+    try:
+        port = int(port_s)
+    except ValueError:
+        raise ValueError(f'Неизвестный формат {proxy}')
+
+    return {
+        'server': f'{scheme}://{host}:{port}',
+        'username': user,
+        'password': pw,
+    }
+
+
 class ProxyRotator:
     """ Ротатор прокси с временным баном """
 
@@ -36,7 +92,7 @@ class ProxyRotator:
         self._banned_untils: dict[str, float] = {}
         self._consecutive_fails: dict[str, int] = {}
         self._max_ban_minutes = max_ban_minutes
-        self._lock = threading.Lock()
+        self._lock = asyncio.Lock()
 
         logger.info(
             "ProxyRotator: инициализирован с %d прокси (max_ban=%d мин)",
@@ -49,13 +105,13 @@ class ProxyRotator:
         return time.time() > self._banned_untils.get(proxy, 0)
 
     @log_calls(logger=logger, level=logging.DEBUG)
-    def get_next_proxy(self) -> str | None:
+    async def get_next_proxy(self) -> str | None:
         """ Возвращает следующую доступную прокси """
         if not self._proxies:
             logger.warning("get_next_proxy: пул прокси пуст")
             return None
 
-        with self._lock:
+        async with self._lock:
             available = [p for p in self._proxies if self._is_available(p)]
 
             if not available:
@@ -70,7 +126,7 @@ class ProxyRotator:
                         "get_next_proxy: все прокси в бане, ждём %.1f сек",
                         min(wait, 30),
                     )
-                    time.sleep(min(wait, 30))
+                    await asyncio.sleep(min(wait, 30))
 
                 available = [p for p in self._proxies if self._is_available(p)]
                 if not available:
@@ -81,9 +137,9 @@ class ProxyRotator:
             return proxy
 
     @log_calls(logger=logger, level=logging.DEBUG)
-    def report_fails(self, proxy: str, is_blok_ip: bool) -> None:
+    async def report_fails(self, proxy: str, is_blok_ip: bool) -> None:
         """ Увеличивает счётчик ошибок и временно банит прокси """
-        with self._lock:
+        async with self._lock:
             fails = self._consecutive_fails.get(proxy, 0) + 1
             self._consecutive_fails[proxy] = fails
 
@@ -100,9 +156,9 @@ class ProxyRotator:
             )
 
     @log_calls(logger=logger, level=logging.DEBUG)
-    def report_success(self, proxy: str) -> None:
+    async def report_success(self, proxy: str) -> None:
         """ Сбрасывает счётчик ошибок для прокси """
-        with self._lock:
+        async with self._lock:
             if proxy in self._consecutive_fails:
                 logger.info(
                     "report_success: прокси %s восстановлена (было ошибок: %d)",
