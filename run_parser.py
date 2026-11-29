@@ -49,6 +49,35 @@ def _progress(stage, current, total, started):
     )
 
 
+async def stage_companies(stage_started):
+    companies = await asyncio.to_thread(client_chk.get_data)
+    logger.info("Получено компаний из API: %d (%.1fс)", len(companies), time.time() - stage_started)
+
+    existing_companies = await asyncio.to_thread(get_existing_inns, COMPANY_TABLE_NAME)
+    new_companies = [
+        c for c in companies
+        if (c.get("inn") or "").strip() and (c.get("inn") or "").strip() not in existing_companies
+    ]
+
+    if new_companies:
+        await asyncio.to_thread(
+            add_entries,
+            DB_NAME,
+            COMPANY_TABLE_NAME,
+            [
+                "inn", "name", "status", "priority", "date_registration",
+                "date_liquidation", "okved_id", "okved_name", "region_id", "region_name",
+            ],
+            prepare_company_row(new_companies),
+        )
+
+    logger.info(
+        "Стадия 1/3 завершена: новых компаний %d (%.1fс)",
+        len(new_companies), time.time() - stage_started,
+    )
+    return len(new_companies)
+
+
 async def stage_links(pending_inns, concurrency, stage_started):
     sem = asyncio.Semaphore(concurrency)
     counter = {"done": 0, "found": 0}
@@ -64,16 +93,19 @@ async def stage_links(pending_inns, concurrency, stage_started):
                     result = None
 
                 if result:
-                    await asyncio.to_thread(
-                        add_entries,
-                        DB_NAME,
-                        LINK_TABLE_NAME,
-                        ["inn", "link"],
-                        prepare_link_row(result),
-                    )
-                    logger.info("Найдена ссылка для ИНН %s: %s", inn, result["link"])
-                    async with lock:
-                        counter["found"] += 1
+                    try:
+                        await asyncio.to_thread(
+                            add_entries,
+                            DB_NAME,
+                            LINK_TABLE_NAME,
+                            ["inn", "link"],
+                            prepare_link_row(result),
+                        )
+                        logger.info("Найдена ссылка для ИНН %s: %s", inn, result["link"])
+                        async with lock:
+                            counter["found"] += 1
+                    except Exception:
+                        logger.exception("Не удалось сохранить ссылку для ИНН %s", inn)
                 else:
                     logger.warning("Ссылка не найдена для ИНН %s", inn)
 
@@ -115,7 +147,11 @@ async def stage_finances(links, existing_fin, existing_debt, concurrency, stage_
                     if (inn, int(d["year"])) not in existing_debt
                 ]
 
-                fin_inserted, debt_inserted = await asyncio.to_thread(save_finances, data)
+                try:
+                    fin_inserted, debt_inserted = await asyncio.to_thread(save_finances, data)
+                except Exception:
+                    logger.exception("Не удалось сохранить финансы для ИНН %s", inn)
+                    fin_inserted, debt_inserted = 0, 0
 
                 logger.info(
                     "ИНН %s: financials +%d, net_debt +%d",
@@ -134,52 +170,55 @@ async def stage_finances(links, existing_fin, existing_debt, concurrency, stage_
 
 async def main():
     total_started = time.time()
-
-    logger.info("=== Стадия 1/3: загрузка компаний из API ===")
-    stage_started = time.time()
-    companies = client_chk.get_data()
-    logger.info("Получено компаний из API: %d (%.1fс)", len(companies), time.time() - stage_started)
-
-    existing_companies = get_existing_inns(COMPANY_TABLE_NAME)
-    new_companies = [c for c in companies if (c.get("inn") or "").strip() not in existing_companies]
-
-    add_entries(
-        DB_NAME,
-        COMPANY_TABLE_NAME,
-        [
-            "inn", "name", "status", "priority", "date_registration",
-            "date_liquidation", "okved_id", "okved_name", "region_id", "region_name",
-        ],
-        prepare_company_row(new_companies),
-    )
-    logger.info("Стадия 1/3 завершена: новых компаний %d (%.1fс)",
-                len(new_companies), time.time() - stage_started)
+    #
+    # logger.info("=== Стадия 1/3: загрузка компаний из API ===")
+    # stage_started = time.time()
+    # try:
+    #     new_count = await stage_companies(stage_started)
+    # except Exception:
+    #     logger.exception("Стадия 1/3 упала")
+    #     new_count = 0
+    # logger.info("Стадия 1/3 завершена: новых компаний %d (%.1fс)", new_count, time.time() - stage_started)
 
     logger.info("=== Стадия 2/3: поиск ссылок на карточки компаний ===")
     stage_started = time.time()
-    inns = [r[0] for r in client.execute(f"SELECT inn FROM {DB_NAME}.{COMPANY_TABLE_NAME}")]
-    existing_links = get_existing_inns(LINK_TABLE_NAME)
-    pending_inns = [inn for inn in inns if inn not in existing_links]
+    inns = await asyncio.to_thread(
+        lambda: [r[0] for r in client.execute(f"SELECT inn FROM {DB_NAME}.{COMPANY_TABLE_NAME}")]
+    )
+    existing_links = await asyncio.to_thread(get_existing_inns, LINK_TABLE_NAME)
+    pending_inns = [inn for inn in inns if inn and inn.strip() and inn not in existing_links]
 
-    logger.info("Стадия 2/3: всего ИНН %d, уже со ссылкой %d, к обработке %d, concurrency=%d",
-                len(inns), len(existing_links), len(pending_inns), CONCURRENCY)
+    logger.info(
+        "Стадия 2/3: всего ИНН %d, уже со ссылкой %d, к обработке %d, concurrency=%d",
+        len(inns), len(existing_links), len(pending_inns), CONCURRENCY,
+    )
 
     found_links = await stage_links(pending_inns, CONCURRENCY, stage_started)
-    logger.info("Стадия 2/3 завершена: найдено ссылок %d из %d (%.1fс)",
-                found_links, len(pending_inns), time.time() - stage_started)
+    logger.info(
+        "Стадия 2/3 завершена: найдено ссылок %d из %d (%.1fс)",
+        found_links, len(pending_inns), time.time() - stage_started,
+    )
 
     logger.info("=== Стадия 3/3: парсинг финансов и чистого долга ===")
     stage_started = time.time()
-    links = client.execute(f"SELECT inn, link FROM {DB_NAME}.{LINK_TABLE_NAME}")
-    existing_fin = get_existing_years(FINANCIALS_TABLE_NAME)
-    existing_debt = get_existing_years(NET_DEBT_TABLE_NAME)
+    links = await asyncio.to_thread(
+        lambda: client.execute(f"SELECT inn, link FROM {DB_NAME}.{LINK_TABLE_NAME}")
+    )
+    existing_fin = await asyncio.to_thread(get_existing_years, FINANCIALS_TABLE_NAME)
+    existing_debt = await asyncio.to_thread(get_existing_years, NET_DEBT_TABLE_NAME)
 
     logger.info("Стадия 3/3: компаний к обработке %d, concurrency=%d", len(links), CONCURRENCY)
 
     total_fin, total_debt = await stage_finances(
         links, existing_fin, existing_debt, CONCURRENCY, stage_started,
     )
-    logger.info("Стадия 3/3 завершена: financials +%d, net_debt +%d (%.1fс)",
-                total_fin, total_debt, time.time() - stage_started)
+    logger.info(
+        "Стадия 3/3 завершена: financials +%d, net_debt +%d (%.1fс)",
+        total_fin, total_debt, time.time() - stage_started,
+    )
 
     logger.info("=== Готово. Общее время: %.1fс ===", time.time() - total_started)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
